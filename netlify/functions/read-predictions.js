@@ -52,33 +52,18 @@ exports.handler = async function () {
       return p.match_date >= startLimit && p.match_date <= endLimit;
     });
 
-    // 4. Overall stats lekérése
-    const { data: finishedMatches, error: finishedError } = await supabase
-      .from("predictions_history")
-      .select("*")
-      .eq("status", "FINISHED")
-      .not("actual_home_goals", "is", null)
-      .not("actual_away_goals", "is", null);
-
-    if (finishedError) throw finishedError;
-    const finished = finishedMatches || [];
-
-    const overallStats = {
-      total: finished.length,
-      exact: finished.filter((m) => m.exact_hit === true).length,
-      over: finished.filter((m) => m.over25_hit === true).length,
-      btts: finished.filter((m) => m.btts_hit === true).length,
-      winner: finished.filter((m) => m.winner_hit === true).length
-    };
 
     return {
       statusCode: 200,
-      headers: { "content-type": "application/json", "cache-control": "no-store" },
+      headers: {
+"content-type": "application/json",
+"cache-control": "public, max-age=0, must-revalidate",
+"netlify-cdn-cache-control": "public, s-maxage=30, stale-while-revalidate=60"
+},
       body: JSON.stringify({
         ok: true,
         match_day: todayStr,
-        predictions: todayPredictions,
-        overall_stats: overallStats
+        predictions: todayPredictions
       })
     };
   } catch (err) {

@@ -1,3 +1,11 @@
+const crypto = require("crypto");
+
+function safeEqual(a, b) {
+ const x = Buffer.from(String(a));
+ const y = Buffer.from(String(b));
+ return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+
 exports.handler = async function (event) {
  try {
   if (event.httpMethod !== "POST") {
@@ -26,7 +34,7 @@ exports.handler = async function (event) {
    };
   }
 
-  if (requestToken !== adminToken) {
+  if (!safeEqual(requestToken, adminToken)) {
    return {
     statusCode: 401,
     headers: { "content-type": "application/json" },
@@ -70,7 +78,9 @@ exports.handler = async function (event) {
    };
   }
 
-  const response = await fetch(`${baseUrl}/.netlify/functions/${target}`);
+  const response = await fetch(`${baseUrl}/.netlify/functions/${target}`, {
+   headers: { "x-internal-token": process.env.INTERNAL_TOKEN || "" }
+  });
   const text = await response.text();
 
   let json;

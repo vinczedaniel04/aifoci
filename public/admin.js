@@ -14,6 +14,15 @@ function setToken(value) {
  localStorage.setItem(TOKEN_KEY, value);
 }
 
+function esc(value) {
+ return String(value ?? "")
+  .replace(/&/g, "&amp;")
+  .replace(/</g, "&lt;")
+  .replace(/>/g, "&gt;")
+  .replace(/"/g, "&quot;")
+  .replace(/'/g, "&#39;");
+}
+
 function formatDate(value) {
  if (!value) return "-";
 
@@ -52,8 +61,8 @@ function renderStatBox(label, value, small = "") {
  return `
   <div class="top-mini-box">
    <span class="label">${label}</span>
-   <strong>${value}</strong>
-   ${small ? `<small>${small}</small>` : ""}
+   <strong>${esc(value)}</strong>
+   ${small ? `<small>${esc(small)}</small>` : ""}
   </div>
  `;
 }
@@ -62,7 +71,7 @@ function renderSettingRow(label, value, suffix = "") {
  return `
   <div class="admin-setting-row">
     <span>${label}</span>
-    <strong>${value}${suffix}</strong>
+    <strong>${esc(value)}${esc(suffix)}</strong>
   </div>
  `;
 }
@@ -91,9 +100,17 @@ function renderModelSettings(settings) {
       ${renderSettingRow("Minimum csapatgól BTTS-hez", num(settings.min_team_goal_for_btts, 3))}
       ${renderSettingRow("Mean regression", num(settings.mean_regression_strength))}
       ${renderSettingRow("Forma boost", num(settings.form_boost_weight))}
+      ${settings.home_goal_scale != null ? renderSettingRow("Hazai gól-skála", num(settings.home_goal_scale)) : ""}
+      ${settings.away_goal_scale != null ? renderSettingRow("Vendég gól-skála", num(settings.away_goal_scale)) : ""}
     </div>
   </section>
  `;
+}
+
+function skillText(value) {
+ if (value === null || value === undefined) return "-";
+ const n = Number(value);
+ return Number.isFinite(n) ? `${(n * 100).toFixed(1)}%` : "-";
 }
 
 function renderTrainingLog(log, index) {
@@ -101,7 +118,20 @@ function renderTrainingLog(log, index) {
  const metrics = safeJson(log.metrics);
 
  const isOpen = index === 0;
- const bodyId = `training-log-${log.id || index}`;
+ const bodyId = `training-log-${String(log.id || index).replace(/[^a-zA-Z0-9_-]/g, "")}`;
+
+ const decisions = Array.isArray(metrics?.decisions) ? metrics.decisions : [];
+ const decisionRows = decisions
+  .map(
+   (d) => `
+    <div class="admin-change-row">
+      <span>${esc(d.param)}</span>
+      <b>${esc(d.action)}</b>
+      <em>${esc(d.reason)}</em>
+    </div>
+   `
+  )
+  .join("");
 
  const changeRows = Object.entries(changes)
   .map(([key, item]) => {
@@ -110,9 +140,9 @@ function renderTrainingLog(log, index) {
 
    return `
     <div class="admin-change-row">
-      <span>${key}</span>
-      <b>${item.old} → ${item.new}</b>
-      <em class="${diffClass}">${diff > 0 ? "+" : ""}${item.diff}</em>
+      <span>${esc(key)}</span>
+      <b>${esc(item.old)} → ${esc(item.new)}</b>
+      <em class="${diffClass}">${diff > 0 ? "+" : ""}${esc(item.diff)}</em>
     </div>
    `;
   })
@@ -135,7 +165,7 @@ function renderTrainingLog(log, index) {
     <div class="day-accordion-body ${isOpen ? "open" : ""}" id="${bodyId}">
       ${
        log.error
-        ? `<div class="ticket-empty admin-error">${log.error}</div>`
+        ? `<div class="ticket-empty admin-error">${esc(log.error)}</div>`
         : `
           <div class="admin-metrics-grid">
             ${renderSettingRow("1X2 találati arány", pct(metrics?.overall?.winner_rate))}
@@ -144,11 +174,21 @@ function renderTrainingLog(log, index) {
             ${renderSettingRow("1. Félidő Over találat", pct(metrics?.overall?.ht_over_rate))}
             ${renderSettingRow("Hazai favorit miss", pct(metrics?.miss_breakdown?.home_favorite_miss_rate))}
             ${renderSettingRow("1. Félidő Over miss", pct(metrics?.miss_breakdown?.ht_over_miss_rate))}
+            ${renderSettingRow("1X2 Brier skill", skillText(metrics?.diagnostics?.one_x_two?.skill))}
+            ${renderSettingRow("Over 2.5 Brier skill", skillText(metrics?.diagnostics?.over25?.skill))}
+            ${renderSettingRow("BTTS Brier skill", skillText(metrics?.diagnostics?.btts?.skill))}
           </div>
 
           <div class="admin-change-list">
             ${changeRows || `<div class="ticket-empty">Nem volt változás.</div>`}
           </div>
+
+          ${
+           decisionRows
+            ? `<div class="top-stat-kicker" style="margin-top:12px">Döntések indoklása</div>
+               <div class="admin-change-list">${decisionRows}</div>`
+            : ""
+          }
         `
       }
     </div>
@@ -204,8 +244,8 @@ function renderTodayTicket(ticket, picks) {
                 (pick) => `
                  <div class="monthly-pick-row">
                   <div class="monthly-pick-main">
-                   <strong>${pick.home_team_name} - ${pick.away_team_name}</strong>
-                   <small>${pick.pick_label} • ${Number(pick.pick_value || 0).toFixed(0)}%</small>
+                   <strong>${esc(pick.home_team_name)} - ${esc(pick.away_team_name)}</strong>
+                   <small>${esc(pick.pick_label)} • ${Number(pick.pick_value || 0).toFixed(0)}%</small>
                   </div>
                   <span class="hit-pill ${pick.is_hit === true ? "hit" : pick.is_hit === false ? "miss" : "pending"}">
                    ${pick.is_hit === true ? "Talált" : pick.is_hit === false ? "Nem" : "Függő"}
@@ -316,9 +356,14 @@ function wireRunButtons() {
 
  buttons.forEach((button) => {
   button.addEventListener("click", async () => {
+   if (button.disabled) return;
+
    const target = button.getAttribute("data-run-target");
 
    if (!confirm(`Biztosan futtatod ezt: ${target}?`)) return;
+
+   const allButtons = document.querySelectorAll("[data-run-target]");
+   allButtons.forEach((b) => (b.disabled = true));
 
    output.textContent = `${target} futtatása...`;
 
@@ -332,20 +377,38 @@ function wireRunButtons() {
      body: JSON.stringify({ target })
     });
 
-    const data = await response.json();
-    const resultText = JSON.stringify(data, null, 2);
+    // időtúllépésnél (504) a Netlify HTML-t ad vissza, nem JSON-t
+    const raw = await response.text();
+    let data;
 
+    try {
+     data = JSON.parse(raw);
+    } catch {
+     data = {
+      ok: false,
+      status: response.status,
+      message:
+       response.status === 504 || response.status === 502
+        ? "Időtúllépés: a function 10 másodpercnél tovább futott. Lehet, hogy közben lefutott, ellenőrizd az admin panelen."
+        : "Nem JSON válasz érkezett.",
+      raw: raw.slice(0, 500)
+     };
+    }
+
+    const resultText = JSON.stringify(data, null, 2);
     output.textContent = resultText;
 
     if (response.ok) {
      await loadAdminPanel();
      const newOutput = document.getElementById("admin-run-output");
-     if (newOutput) {
-         newOutput.textContent = resultText;
-     }
+     if (newOutput) newOutput.textContent = resultText;
     }
    } catch (error) {
     output.textContent = error.message || "Hiba történt.";
+   } finally {
+    document
+     .querySelectorAll("[data-run-target]")
+     .forEach((b) => (b.disabled = false));
    }
   });
  });

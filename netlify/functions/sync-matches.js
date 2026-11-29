@@ -1,6 +1,31 @@
 const { createClient } = require("@supabase/supabase-js");
 
-exports.handler = async function () {
+const crypto = require("crypto");
+
+function safeEqual(a, b) {
+ const x = Buffer.from(String(a));
+ const y = Buffer.from(String(b));
+ return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+
+// Opcionális belső védelem: csak akkor kötelező, ha az INTERNAL_TOKEN env be van állítva.
+function isInternalAuthorized(event) {
+ const expected = process.env.INTERNAL_TOKEN;
+ if (!expected) return true;
+ const headers = event?.headers || {};
+ const provided = headers["x-internal-token"] || headers["X-Internal-Token"] || "";
+ return safeEqual(provided, expected);
+}
+
+const UNAUTHORIZED = {
+ statusCode: 401,
+ headers: { "content-type": "application/json" },
+ body: JSON.stringify({ error: "Nincs jogosultság." })
+};
+
+exports.handler = async function (event) {
+ if (!isInternalAuthorized(event)) return UNAUTHORIZED;
+
  try {
   const supabase = createClient(
    process.env.SUPABASE_URL,
@@ -117,7 +142,19 @@ exports.handler = async function () {
   );
 
   const hasAnyTodayInDb = existingRows.length > 0;
-  const competitionsToFetch = DEFAULT_COMPETITIONS;
+  // Opcionális szűrés: ?competitions=CL,PL (kevesebb API-kérés és kevesebb futási idő)
+  const requestedCompetitions = String(event?.queryStringParameters?.competitions || "")
+   .split(",")
+   .map((code) => code.trim().toUpperCase())
+   .filter(Boolean);
+
+  const filteredCompetitions = DEFAULT_COMPETITIONS.filter((code) =>
+   requestedCompetitions.includes(code)
+  );
+
+  const competitionsToFetch = filteredCompetitions.length
+   ? filteredCompetitions
+   : DEFAULT_COMPETITIONS;
 
   let allMatches = [];
   const usedCompetitions = [];

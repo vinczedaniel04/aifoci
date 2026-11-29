@@ -1,6 +1,33 @@
 const { createClient } = require("@supabase/supabase-js");
 
-exports.handler = async function () {
+const crypto = require("crypto");
+
+function safeEqual(a, b) {
+ const x = Buffer.from(String(a));
+ const y = Buffer.from(String(b));
+ return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+
+function isInternalAuthorized(event) {
+ const expected = process.env.INTERNAL_TOKEN;
+ if (!expected) return true;
+ const headers = event?.headers || {};
+ const provided = headers["x-internal-token"] || headers["X-Internal-Token"] || "";
+ return safeEqual(provided, expected);
+}
+
+exports.handler = async function (event) {
+ if (!isInternalAuthorized(event)) {
+  return {
+   statusCode: 401,
+   headers: { "content-type": "application/json" },
+   body: JSON.stringify({ error: "Nincs jogosultság." })
+  };
+ }
+
+ // ?mode=live: csak az élő állás / végeredmény / találatok átvezetése (nincs új predikció, nincs szelvénykészítés)
+ const liveOnly = String(event?.queryStringParameters?.mode || "") === "live";
+
  try {
   const supabaseUrl = process.env.SUPABASE_URL;
   const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -185,6 +212,10 @@ exports.handler = async function () {
     expectedAwayGoals = (expectedAwayGoals * 0.6) + (avg * 0.4);
    }
 
+   // opcionális, tanult gól-skála (train-model); ha az oszlop nincs, 1-gyel szorzunk
+   expectedHomeGoals *= Number(settings.home_goal_scale || 1);
+   expectedAwayGoals *= Number(settings.away_goal_scale || 1);
+
    expectedHomeGoals = clamp(Number(expectedHomeGoals.toFixed(2)), 0.85, 3.2);
    expectedAwayGoals = clamp(Number(expectedAwayGoals.toFixed(2)), 0.70, 2.9);
 
@@ -249,6 +280,9 @@ exports.handler = async function () {
     homeWin /= probabilitySum;
     draw /= probabilitySum;
     awayWin /= probabilitySum;
+    // az Over és a BTTS valószínűséget is ugyanazzal az összeggel normalizáljuk
+    over25 /= probabilitySum;
+    btts /= probabilitySum;
    }
 
    const totalGoals = expectedHomeGoals + expectedAwayGoals;
@@ -369,6 +403,43 @@ exports.handler = async function () {
    const rows = todayPredictions || [];
    const candidates = [];
 
+   const VOID_MATCH_STATUSES = ["POSTPONED", "CANCELLED", "SUSPENDED"];
+   const nowMs = Date.now();
+
+   const activeMatches = (matches || []).filter(
+    (m) => !VOID_MATCH_STATUSES.includes((m.status || "").toUpperCase())
+   );
+
+   if (activeMatches.length === 0) {
+    return { created: false, reason: "Nincs mai meccs" };
+   }
+
+   const coverage = rows.length / activeMatches.length;
+
+   const firstKickoff = activeMatches
+    .map((m) => new Date(m.match_date).getTime())
+    .filter((time) => time > nowMs)
+    .sort((a, b) => a - b)[0];
+
+   const minutesToFirstKickoff = firstKickoff ? (firstKickoff - nowMs) / 60000 : -1;
+
+   // Várunk, amíg a mai meccsek legalább 80%-ára van predikció, de legkésőbb
+   // az első kezdés előtt 60 perccel elkészítjük a szelvényt a meglévőkből.
+   if (coverage < 0.8 && minutesToFirstKickoff > 60) {
+    return {
+     created: false,
+     waiting: true,
+     reason: `Még gyűlnek a predikciók (${rows.length}/${activeMatches.length})`
+    };
+   }
+
+   // csak olyan meccs kerülhet a szelvényre, ami még nem kezdődött el
+   const notStartedRows = rows.filter(
+    (row) =>
+     new Date(row.match_date).getTime() > nowMs &&
+     ["TIMED", "SCHEDULED"].includes((row.status || "").toUpperCase())
+   );
+
    function addCandidate({
     row,
     pickType,
@@ -390,7 +461,7 @@ exports.handler = async function () {
     });
    }
 
-   for (const row of rows) {
+   for (const row of notStartedRows) {
     const homeProb = Number(row.predicted_home_win_probability || 0);
     const drawProb = Number(row.predicted_draw_probability || 0);
     const awayProb = Number(row.predicted_away_win_probability || 0);
@@ -556,7 +627,13 @@ exports.handler = async function () {
     .select()
     .single();
 
-   if (ticketInsertError) throw ticketInsertError;
+   if (ticketInsertError) {
+    // párhuzamos futás már létrehozta a mai szelvényt (egyedi index esetén)
+    if (ticketInsertError.code === "23505") {
+     return { created: false, already_exists: true };
+    }
+    throw ticketInsertError;
+   }
 
    const pickRows = finalPicks.map((pick) => ({
     ticket_id: ticketInsert.id,
@@ -591,30 +668,43 @@ exports.handler = async function () {
   }
 
   async function refreshAiTicketResults() {
-   const { data: todayTicket, error: todayTicketError } = await supabase
+   // az elmúlt 3 nap szelvényeit zárjuk le (így a logikai nap váltása után is lezárul a késői meccs)
+   const sinceDay = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000)
+    .toISOString()
+    .slice(0, 10);
+
+   const { data: tickets, error: ticketsError } = await supabase
     .from("ai_tickets")
     .select("*")
-    .eq("ticket_day", matchDay)
-    .maybeSingle();
+    .gte("ticket_day", sinceDay);
 
-   if (todayTicketError) throw todayTicketError;
-   if (!todayTicket) return;
+   if (ticketsError) throw ticketsError;
+   if (!tickets || tickets.length === 0) return;
 
-   const { data: picks, error: picksError } = await supabase
+   const { data: allPicks, error: picksError } = await supabase
     .from("ai_ticket_picks")
     .select("*")
-    .eq("ticket_id", todayTicket.id);
+    .in("ticket_id", tickets.map((ticket) => ticket.id));
 
    if (picksError) throw picksError;
 
-   for (const pick of picks || []) {
-    const { data: match, error: matchError } = await supabase
-     .from("matches")
-     .select("*")
-     .eq("match_id", pick.match_id)
-     .maybeSingle();
+   const picks = allPicks || [];
+   if (picks.length === 0) return;
 
-    if (matchError) throw matchError;
+   const matchIds = Array.from(new Set(picks.map((pick) => pick.match_id)));
+
+   const { data: pickMatches, error: pickMatchesError } = await supabase
+    .from("matches")
+    .select("match_id, status, full_time_home, full_time_away")
+    .in("match_id", matchIds);
+
+   if (pickMatchesError) throw pickMatchesError;
+
+   const matchById = new Map((pickMatches || []).map((m) => [m.match_id, m]));
+   const VOID = ["POSTPONED", "CANCELLED", "SUSPENDED"];
+
+   for (const pick of picks) {
+    const match = matchById.get(pick.match_id);
     if (!match) continue;
     if ((match.status || "").toUpperCase() !== "FINISHED") continue;
 
@@ -625,25 +715,13 @@ exports.handler = async function () {
 
     let isHit = false;
 
-    if (pick.pick_type === "HOME_WIN") {
-     isHit = home > away;
-    }
+    if (pick.pick_type === "HOME_WIN") isHit = home > away;
+    if (pick.pick_type === "AWAY_WIN") isHit = away > home;
+    if (pick.pick_type === "DRAW") isHit = home === away;
+    if (pick.pick_type === "OVER25") isHit = home + away >= 3;
+    if (pick.pick_type === "BTTS_YES") isHit = home > 0 && away > 0;
 
-    if (pick.pick_type === "AWAY_WIN") {
-     isHit = away > home;
-    }
-
-    if (pick.pick_type === "DRAW") {
-     isHit = home === away;
-    }
-
-    if (pick.pick_type === "OVER25") {
-     isHit = home + away >= 3;
-    }
-
-    if (pick.pick_type === "BTTS_YES") {
-     isHit = home > 0 && away > 0;
-    }
+    if (pick.is_hit === isHit) continue;
 
     const { error: updatePickError } = await supabase
      .from("ai_ticket_picks")
@@ -651,30 +729,39 @@ exports.handler = async function () {
      .eq("id", pick.id);
 
     if (updatePickError) throw updatePickError;
+    pick.is_hit = isHit;
    }
 
-   const { data: ticketPicks, error: ticketPicksError } = await supabase
-    .from("ai_ticket_picks")
-    .select("*")
-    .eq("ticket_id", todayTicket.id);
+   for (const ticket of tickets) {
+    const ticketPicks = picks.filter((pick) => pick.ticket_id === ticket.id);
+    if (ticketPicks.length === 0) continue;
 
-   if (ticketPicksError) throw ticketPicksError;
-   if (!ticketPicks || ticketPicks.length === 0) return;
+    // a halasztott / törölt meccsek tippjei nem számítanak bele a szelvénybe
+    const activePicks = ticketPicks.filter((pick) => {
+     const match = matchById.get(pick.match_id);
+     return !(match && VOID.includes((match.status || "").toUpperCase()));
+    });
 
-   const hits = ticketPicks.filter((p) => p.is_hit === true).length;
-   const allFinished = ticketPicks.every((p) => p.is_hit !== null);
-   const isFullHit = allFinished && hits === ticketPicks.length;
+    const hits = activePicks.filter((pick) => pick.is_hit === true).length;
+    const allSettled = activePicks.length > 0 && activePicks.every((pick) => pick.is_hit !== null);
+    const isFullHit = allSettled && hits === activePicks.length;
+    const totalPicks = activePicks.length;
 
-   const { error: updateTicketError } = await supabase
-    .from("ai_tickets")
-    .update({
-     hits,
-     is_full_hit: isFullHit,
-     total_picks: ticketPicks.length
-    })
-    .eq("id", todayTicket.id);
+    if (
+     ticket.hits === hits &&
+     ticket.is_full_hit === isFullHit &&
+     ticket.total_picks === totalPicks
+    ) {
+     continue;
+    }
 
-   if (updateTicketError) throw updateTicketError;
+    const { error: updateTicketError } = await supabase
+     .from("ai_tickets")
+     .update({ hits, is_full_hit: isFullHit, total_picks: totalPicks })
+     .eq("id", ticket.id);
+
+    if (updateTicketError) throw updateTicketError;
+   }
   }
 
   const { data: matches, error: matchesError } = await supabase
@@ -711,50 +798,163 @@ exports.handler = async function () {
    formMap.set(row.team_id, row);
   }
 
+  const nowMs = Date.now();
+  const nowIso = new Date().toISOString();
+
   const rowsToInsert = [];
   const rowsToUpdateUnlocked = [];
   const rowsToUpdateLocked = [];
   const rowsToPatch1X2 = [];
 
+  let skippedLate = 0;
+  let skippedUnchanged = 0;
+
+  const LOCKED_STATUSES = ["LIVE", "IN_PLAY", "PAUSED", "FINISHED"];
+
+  function sameValue(a, b) {
+   if (a === "") a = null;
+   if (b === "") b = null;
+
+   if (a === null || a === undefined || b === null || b === undefined) {
+    return (a ?? null) === (b ?? null);
+   }
+
+   if (typeof a !== "object" && typeof b !== "object") {
+    const na = Number(a);
+    const nb = Number(b);
+    if (Number.isFinite(na) && Number.isFinite(nb) && a !== "" && b !== "") {
+     return na === nb;
+    }
+    return a === b;
+   }
+
+   return JSON.stringify(a) === JSON.stringify(b);
+  }
+
+  function changedKeys(existing, next, keys) {
+   return keys.filter((key) => !sameValue(existing[key], next[key]));
+  }
+
+  async function runInChunks(items, size, worker) {
+   for (let i = 0; i < items.length; i += size) {
+    await Promise.all(items.slice(i, i + size).map(worker));
+   }
+  }
+
+  const LOCKED_KEYS = [
+   "status", "live_home", "live_away", "half_time_home", "half_time_away", "minute",
+   "home_form", "away_form", "actual_home_goals", "actual_away_goals",
+   "exact_hit", "over25_hit", "btts_hit", "winner_hit", "ht_over05_hit"
+  ];
+
+  const UNLOCKED_KEYS = [
+   "match_date", "competition_code", "competition_name", "competition_emblem", "status",
+   "home_team_name", "away_team_name", "home_team_crest", "away_team_crest",
+   "home_form", "away_form", "live_home", "live_away", "half_time_home", "half_time_away", "minute",
+   "predicted_score", "predicted_home_goals", "predicted_away_goals", "predicted_total_goals",
+   "predicted_ht_goals", "predicted_ht_over05_probability", "final_ht_over05_tip",
+   "predicted_over25_probability", "predicted_btts_probability",
+   "predicted_home_win_probability", "predicted_draw_probability", "predicted_away_win_probability",
+   "predicted_1x2_pick", "final_over25_tip", "final_btts_tip",
+   "used_home_advantage", "used_over25_threshold", "used_btts_threshold", "explanation"
+  ];
+
   for (const match of matches || []) {
-   const homeForm = formMap.get(match.home_team_id);
-   const awayForm = formMap.get(match.away_team_id);
-
-   if (!homeForm || !awayForm) continue;
-
-   const homeLast5Form = safeFormArray(homeForm.last_5_form);
-   const awayLast5Form = safeFormArray(awayForm.last_5_form);
-
    const existingPrediction = existingPredictionMap.get(match.match_id);
 
    const statusUpper = (match.status || "").toUpperCase();
    const isFinished = statusUpper === "FINISHED";
-   const isLockedStatus = ["LIVE", "IN_PLAY", "PAUSED", "FINISHED"].includes(statusUpper);
+   const kickedOff = new Date(match.match_date).getTime() <= nowMs;
+   const isLocked = LOCKED_STATUSES.includes(statusUpper) || kickedOff;
 
-   const actualTotal = isFinished
-    ? (match.full_time_home ?? 0) + (match.full_time_away ?? 0)
-    : null;
+   // Kezdés után nem készítünk új predikciót: az utólagos tipp torzítaná a statisztikát és a tanítást.
+   if (!existingPrediction && isLocked) {
+    skippedLate += 1;
+    continue;
+   }
 
-   const actualBtts = isFinished
-    ? (match.full_time_home ?? 0) > 0 && (match.full_time_away ?? 0) > 0
-    : null;
+   const homeForm = formMap.get(match.home_team_id);
+   const awayForm = formMap.get(match.away_team_id);
 
-   const actualScore = isFinished
-    ? `${match.full_time_home ?? 0}-${match.full_time_away ?? 0}`
-    : null;
+   // ---------- ZÁROLT (elkezdődött / lejátszott) meccs: csak az állás és a találatok frissülnek ----------
+   if (existingPrediction && isLocked) {
+    const homeLast5Form = homeForm ? safeFormArray(homeForm.last_5_form) : existingPrediction.home_form;
+    const awayLast5Form = awayForm ? safeFormArray(awayForm.last_5_form) : existingPrediction.away_form;
 
-   const actual1x2 = isFinished ? getActual1x2Result(match) : null;
+    let exact_hit = null;
+    let over25_hit = null;
+    let btts_hit = null;
+    let winner_hit = null;
+    let ht_over05_hit = null;
 
-   const prediction = predictMatch(match, homeForm, awayForm, settingsRow);
+    if (isFinished) {
+     const hg = match.full_time_home ?? 0;
+     const ag = match.full_time_away ?? 0;
+     const actualScore = `${hg}-${ag}`;
+     const actualTotal = hg + ag;
+     const actualBtts = hg > 0 && ag > 0;
 
-   if (existingPrediction && isLockedStatus) {
+     let actual1x2 = "DRAW";
+     if (hg > ag) actual1x2 = "HOME";
+     else if (hg < ag) actual1x2 = "AWAY";
+
+     exact_hit = existingPrediction.predicted_score === actualScore;
+     over25_hit = (existingPrediction.final_over25_tip === "2,5 FELETT") === (actualTotal > 2.5);
+     btts_hit = (existingPrediction.final_btts_tip === "IGEN") === actualBtts;
+     winner_hit =
+      existingPrediction.predicted_1x2_pick != null
+       ? existingPrediction.predicted_1x2_pick === actual1x2
+       : null;
+
+     if (
+      match.half_time_home != null &&
+      match.half_time_away != null &&
+      existingPrediction.final_ht_over05_tip
+     ) {
+      const actualHtTotal = match.half_time_home + match.half_time_away;
+      ht_over05_hit =
+       (existingPrediction.final_ht_over05_tip === "0,5 FELETT") === (actualHtTotal > 0);
+     }
+    }
+
+    // Az 1. félidős tipp (final_ht_over05_tip) itt már NEM íródik felül, így a találat utólag sem változhat.
+    const nextLocked = {
+     status: match.status,
+     live_home: match.live_home ?? null,
+     live_away: match.live_away ?? null,
+     half_time_home: match.half_time_home ?? null,
+     half_time_away: match.half_time_away ?? null,
+     minute: match.minute ?? null,
+     home_form: homeLast5Form,
+     away_form: awayLast5Form,
+     actual_home_goals: isFinished ? match.full_time_home : null,
+     actual_away_goals: isFinished ? match.full_time_away : null,
+     exact_hit,
+     over25_hit,
+     btts_hit,
+     winner_hit,
+     ht_over05_hit
+    };
+
+    const diffKeys = changedKeys(existingPrediction, nextLocked, LOCKED_KEYS);
+
+    if (diffKeys.length > 0) {
+     const patch = {};
+     for (const key of diffKeys) patch[key] = nextLocked[key];
+     rowsToUpdateLocked.push({ match_id: match.match_id, patch });
+    } else {
+     skippedUnchanged += 1;
+    }
+
     const missing1X2 =
      existingPrediction.predicted_home_win_probability == null ||
      existingPrediction.predicted_draw_probability == null ||
      existingPrediction.predicted_away_win_probability == null ||
      existingPrediction.predicted_1x2_pick == null;
 
-    if (missing1X2) {
+    if (missing1X2 && !liveOnly && homeForm && awayForm) {
+     const prediction = predictMatch(match, homeForm, awayForm, settingsRow);
+
      rowsToPatch1X2.push({
       match_id: match.match_id,
       predicted_home_win_probability: prediction.predicted_home_win_probability,
@@ -766,42 +966,21 @@ exports.handler = async function () {
       used_home_advantage: prediction.used_home_advantage,
       used_over25_threshold: prediction.used_over25_threshold,
       used_btts_threshold: prediction.used_btts_threshold,
-      updated_at: new Date().toISOString()
+      updated_at: nowIso
      });
     }
-
-    rowsToUpdateLocked.push({
-     match_id: match.match_id,
-     status: match.status,
-     live_home: match.live_home ?? null,
-     live_away: match.live_away ?? null,
-     half_time_home: match.half_time_home ?? null,
-     half_time_away: match.half_time_away ?? null,
-     minute: match.minute ?? null,
-     home_form: homeLast5Form,
-     away_form: awayLast5Form,
-     actual_home_goals: isFinished ? match.full_time_home : null,
-     actual_away_goals: isFinished ? match.full_time_away : null,
-     winner_hit:
-      isFinished && existingPrediction.predicted_1x2_pick
-       ? existingPrediction.predicted_1x2_pick === actual1x2
-       : null,
-     predicted_ht_goals: prediction.predicted_ht_goals,
-     predicted_ht_over05_probability: prediction.predicted_ht_over05_probability,
-     final_ht_over05_tip: prediction.final_ht_over05_tip,
-     updated_at: new Date().toISOString()
-    });
 
     continue;
    }
 
-   const actualHtTotal = (match.half_time_home != null && match.half_time_away != null)
-    ? (match.half_time_home + match.half_time_away)
-    : null;
+   // ---------- NEM ZÁROLT meccs: új predikció vagy frissítés kezdés előtt ----------
+   if (liveOnly) continue;
+   if (!homeForm || !awayForm) continue;
 
-   const ht_over05_hit = isFinished && actualHtTotal != null
-    ? (prediction.final_ht_over05_tip === "0,5 FELETT") === (actualHtTotal > 0)
-    : null;
+   const homeLast5Form = safeFormArray(homeForm.last_5_form);
+   const awayLast5Form = safeFormArray(awayForm.last_5_form);
+
+   const prediction = predictMatch(match, homeForm, awayForm, settingsRow);
 
    const predictionRow = {
     match_id: match.match_id,
@@ -845,23 +1024,28 @@ exports.handler = async function () {
     used_btts_threshold: prediction.used_btts_threshold,
     explanation: prediction.explanation,
 
-    actual_home_goals: isFinished ? match.full_time_home : null,
-    actual_away_goals: isFinished ? match.full_time_away : null,
-    exact_hit: isFinished ? prediction.predicted_score === actualScore : null,
-    over25_hit: isFinished
-     ? (prediction.final_over25_tip === "2,5 FELETT") === (actualTotal > 2.5)
-     : null,
-    btts_hit: isFinished
-     ? (prediction.final_btts_tip === "IGEN") === actualBtts
-     : null,
-    winner_hit: isFinished ? prediction.predicted_1x2_pick === actual1x2 : null,
-    ht_over05_hit,
+    actual_home_goals: null,
+    actual_away_goals: null,
+    exact_hit: null,
+    over25_hit: null,
+    btts_hit: null,
+    winner_hit: null,
+    ht_over05_hit: null,
 
-    updated_at: new Date().toISOString()
+    updated_at: nowIso
    };
 
    if (existingPrediction) {
-    rowsToUpdateUnlocked.push(predictionRow);
+    const diffKeys = changedKeys(existingPrediction, predictionRow, UNLOCKED_KEYS);
+
+    if (diffKeys.length > 0) {
+     const patch = {};
+     for (const key of diffKeys) patch[key] = predictionRow[key];
+     patch.updated_at = nowIso;
+     rowsToUpdateUnlocked.push({ match_id: match.match_id, patch });
+    } else {
+     skippedUnchanged += 1;
+    }
    } else {
     rowsToInsert.push(predictionRow);
    }
@@ -875,172 +1059,61 @@ exports.handler = async function () {
    if (insertError) throw insertError;
   }
 
-  for (const row of rowsToPatch1X2) {
+  await runInChunks(rowsToPatch1X2, 8, async (row) => {
+   const { match_id, ...patch } = row;
+
    const { error: patchError } = await supabase
     .from("predictions_history")
-    .update({
-     predicted_home_win_probability: row.predicted_home_win_probability,
-     predicted_draw_probability: row.predicted_draw_probability,
-     predicted_away_win_probability: row.predicted_away_win_probability,
-     predicted_1x2_pick: row.predicted_1x2_pick,
-     final_over25_tip: row.final_over25_tip,
-     final_btts_tip: row.final_btts_tip,
-     used_home_advantage: row.used_home_advantage,
-     used_over25_threshold: row.used_over25_threshold,
-     used_btts_threshold: row.used_btts_threshold,
-     updated_at: row.updated_at
-    })
-    .eq("match_id", row.match_id);
+    .update(patch)
+    .eq("match_id", match_id);
 
    if (patchError) throw patchError;
-  }
+  });
 
-  for (const row of rowsToUpdateLocked) {
-   const { data: existingRow, error: existingRowError } = await supabase
-    .from("predictions_history")
-    .select("predicted_score, final_over25_tip, final_btts_tip, final_ht_over05_tip, predicted_1x2_pick")
-    .eq("match_id", row.match_id)
-    .maybeSingle();
-
-   if (existingRowError) throw existingRowError;
-   if (!existingRow) continue;
-
-   const isFinishedLocked = (row.status || "").toUpperCase() === "FINISHED";
-
-   let exact_hit = null;
-   let over25_hit = null;
-   let btts_hit = null;
-   let winner_hit = null;
-   let ht_over05_hit = null;
-
-   if (isFinishedLocked) {
-    const actualScore = `${row.actual_home_goals ?? 0}-${row.actual_away_goals ?? 0}`;
-    const actualTotal = (row.actual_home_goals ?? 0) + (row.actual_away_goals ?? 0);
-    const actualBtts =
-     (row.actual_home_goals ?? 0) > 0 && (row.actual_away_goals ?? 0) > 0;
-
-    let actual1x2 = "DRAW";
-    if ((row.actual_home_goals ?? 0) > (row.actual_away_goals ?? 0)) {
-     actual1x2 = "HOME";
-    } else if ((row.actual_home_goals ?? 0) < (row.actual_away_goals ?? 0)) {
-     actual1x2 = "AWAY";
-    }
-
-    const actualHtTotal = (row.half_time_home != null && row.half_time_away != null)
-     ? (row.half_time_home + row.half_time_away)
-     : null;
-
-    exact_hit = existingRow.predicted_score === actualScore;
-    over25_hit = (existingRow.final_over25_tip === "2,5 FELETT") === (actualTotal > 2.5);
-    btts_hit = (existingRow.final_btts_tip === "IGEN") === actualBtts;
-    winner_hit =
-     existingRow.predicted_1x2_pick != null
-      ? existingRow.predicted_1x2_pick === actual1x2
-      : null;
-
-    if (actualHtTotal != null && existingRow.final_ht_over05_tip) {
-     ht_over05_hit = (existingRow.final_ht_over05_tip === "0,5 FELETT") === (actualHtTotal > 0);
-    }
-   }
-
+  await runInChunks(rowsToUpdateLocked, 8, async (row) => {
    const { error: updateError } = await supabase
     .from("predictions_history")
-    .update({
-     status: row.status,
-     live_home: row.live_home,
-     live_away: row.live_away,
-     half_time_home: row.half_time_home,
-     half_time_away: row.half_time_away,
-     minute: row.minute,
-     home_form: row.home_form,
-     away_form: row.away_form,
-     actual_home_goals: row.actual_home_goals,
-     actual_away_goals: row.actual_away_goals,
-     exact_hit,
-     over25_hit,
-     btts_hit,
-     winner_hit,
-     ht_over05_hit,
-     predicted_ht_goals: row.predicted_ht_goals,
-     predicted_ht_over05_probability: row.predicted_ht_over05_probability,
-     final_ht_over05_tip: row.final_ht_over05_tip,
-     updated_at: row.updated_at
-    })
+    .update({ ...row.patch, updated_at: nowIso })
     .eq("match_id", row.match_id);
 
    if (updateError) throw updateError;
-  }
+  });
 
-  for (const row of rowsToUpdateUnlocked) {
+  await runInChunks(rowsToUpdateUnlocked, 8, async (row) => {
    const { error: updateError } = await supabase
     .from("predictions_history")
-    .update({
-     match_date: row.match_date,
-     competition_code: row.competition_code,
-     competition_name: row.competition_name,
-     competition_emblem: row.competition_emblem,
-     status: row.status,
-
-     home_team_name: row.home_team_name,
-     away_team_name: row.away_team_name,
-     home_team_crest: row.home_team_crest,
-     away_team_crest: row.away_team_crest,
-
-     home_form: row.home_form,
-     away_form: row.away_form,
-
-     live_home: row.live_home,
-     live_away: row.live_away,
-     half_time_home: row.half_time_home,
-     half_time_away: row.half_time_away,
-     minute: row.minute,
-
-     predicted_score: row.predicted_score,
-     predicted_home_goals: row.predicted_home_goals,
-     predicted_away_goals: row.predicted_away_goals,
-     predicted_total_goals: row.predicted_total_goals,
-     predicted_ht_goals: row.predicted_ht_goals,
-     predicted_ht_over05_probability: row.predicted_ht_over05_probability,
-     final_ht_over05_tip: row.final_ht_over05_tip,
-     predicted_over25_probability: row.predicted_over25_probability,
-     predicted_btts_probability: row.predicted_btts_probability,
-     predicted_home_win_probability: row.predicted_home_win_probability,
-     predicted_draw_probability: row.predicted_draw_probability,
-     predicted_away_win_probability: row.predicted_away_win_probability,
-     predicted_1x2_pick: row.predicted_1x2_pick,
-     final_over25_tip: row.final_over25_tip,
-     final_btts_tip: row.final_btts_tip,
-     used_home_advantage: row.used_home_advantage,
-     used_over25_threshold: row.used_over25_threshold,
-     used_btts_threshold: row.used_btts_threshold,
-     explanation: row.explanation,
-
-     actual_home_goals: row.actual_home_goals,
-     actual_away_goals: row.actual_away_goals,
-     exact_hit: row.exact_hit,
-     over25_hit: row.over25_hit,
-     btts_hit: row.btts_hit,
-     winner_hit: row.winner_hit,
-     ht_over05_hit: row.ht_over05_hit,
-     updated_at: row.updated_at
-    })
+    .update(row.patch)
     .eq("match_id", row.match_id);
 
    if (updateError) throw updateError;
+  });
+
+  const finishedUpdated = rowsToUpdateLocked.some(
+   (row) => (row.patch.status || "").toUpperCase() === "FINISHED" || row.patch.winner_hit != null
+  );
+
+  let aiTicket = null;
+
+  if (!liveOnly) {
+   aiTicket = await saveAiTicketIfMissing();
   }
 
-  const aiTicket = await saveAiTicketIfMissing();
-  await refreshAiTicketResults();
+  if (!liveOnly || finishedUpdated) {
+   await refreshAiTicketResults();
+  }
 
   return {
    statusCode: 200,
-   headers: { "content-type": "application/json" },
+   headers: { "content-type": "application/json", "cache-control": "no-store" },
    body: JSON.stringify({
     ok: true,
+    mode: liveOnly ? "live" : "full",
     inserted: rowsToInsert.length,
     updated_locked: rowsToUpdateLocked.length,
     updated_unlocked: rowsToUpdateUnlocked.length,
     patched_1x2_locked: rowsToPatch1X2.length,
+    skipped_unchanged: skippedUnchanged,
+    skipped_late: skippedLate,
     match_day: matchDay,
     ai_ticket: aiTicket
    })

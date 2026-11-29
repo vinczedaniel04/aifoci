@@ -8,10 +8,8 @@ process.env.SUPABASE_SERVICE_ROLE_KEY
 );
 
 function getTodayUtcDate() {
-const now = new Date();
-return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}-${String(
-now.getUTCDate()
-).padStart(2, "0")}`;
+// logikai nap (UTC-6 óra), egyezik a sync-predictions ticket_day értékével
+return new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
 
 const today = getTodayUtcDate();
@@ -27,7 +25,11 @@ if (ticketError) throw ticketError;
 if (!ticket) {
 return {
 statusCode: 200,
-headers: { "content-type": "application/json" },
+headers: {
+"content-type": "application/json",
+"cache-control": "public, max-age=0, must-revalidate",
+"netlify-cdn-cache-control": "public, s-maxage=60, stale-while-revalidate=120"
+},
 body: JSON.stringify({
 ok: true,
 ticket: null,
@@ -46,7 +48,11 @@ if (picksError) throw picksError;
 
 return {
 statusCode: 200,
-headers: { "content-type": "application/json" },
+headers: {
+"content-type": "application/json",
+"cache-control": "public, max-age=0, must-revalidate",
+"netlify-cdn-cache-control": "public, s-maxage=60, stale-while-revalidate=120"
+},
 body: JSON.stringify({
 ok: true,
 ticket,

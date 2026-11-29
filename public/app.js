@@ -1,12 +1,19 @@
 const statusEl = document.getElementById("status");
 const listEl = document.getElementById("list");
-const aiStatsEl = document.getElementById("ai-stats");
 
-const CACHE_KEY = "foci_predictions_cache";
-const CACHE_TIME = 60 * 1000;
+const TZ = "Europe/Budapest";
 const OPEN_LEAGUES_KEY = "foci_open_leagues";
 const OPEN_MATCHES_KEY = "foci_open_matches";
-const OPEN_STATS_KEY = "foci_stats_open";
+const OPEN_SECTIONS_KEY = "foci_open_sections";
+
+function esc(value) {
+ return String(value ?? "")
+  .replace(/&/g, "&amp;")
+  .replace(/</g, "&lt;")
+  .replace(/>/g, "&gt;")
+  .replace(/"/g, "&quot;")
+  .replace(/'/g, "&#39;");
+}
 
 function factorial(n) {
  if (n <= 1) return 1;
@@ -44,11 +51,12 @@ function buildGoalMatrix(expectedHomeGoals, expectedAwayGoals) {
  return { matrix, topCell };
 }
 
-function renderGoalMatrix(expectedHomeGoals, expectedAwayGoals) {
- const { matrix, topCell } = buildGoalMatrix(
+function renderGoalMatrix(expectedHomeGoals, expectedAwayGoals, predictedScore) {
+ const { matrix, topCell: poissonTop } = buildGoalMatrix(
   expectedHomeGoals,
   expectedAwayGoals
  );
+ const topCell = predictedScore || poissonTop;
 
  let html = `
  <div class="matrix-wrap">
@@ -81,7 +89,7 @@ function renderGoalMatrix(expectedHomeGoals, expectedAwayGoals) {
  html += `
  </tbody>
  </table>
- <div class="matrix-note">A piros cella a legvalószínűbb pontos eredmény.</div>
+ <div class="matrix-note">A piros cella a tippelt eredmény. A százalékok egyszerű Poisson-közelítések, ezért eltérhetnek a fenti valószínűségektől.</div>
  </div>
  `;
 
@@ -152,16 +160,16 @@ function getMatchStatusBadge(item) {
  return `<div class="scheduled-badge">KÖZELGŐ</div>`;
 }
 
-function createToggleSection(title, innerHtml) {
- const sectionId = `toggle-${Math.random().toString(36).slice(2, 10)}`;
+function createToggleSection(title, innerHtml, sectionId) {
+ const isOpen = !!loadOpenState(OPEN_SECTIONS_KEY)[sectionId];
 
  return `
  <div class="toggle-area">
- <button class="toggle-btn" type="button" data-toggle-target="${sectionId}">
- <span>${title}</span>
- <span class="arrow small"></span>
+ <button class="toggle-btn" type="button" aria-expanded="${isOpen}" data-toggle-target="${esc(sectionId)}">
+ <span>${esc(title)}</span>
+ <span class="arrow small ${isOpen ? "open" : ""}"></span>
  </button>
- <div class="toggle-content" id="${sectionId}">
+ <div class="toggle-content ${isOpen ? "open" : ""}" id="${esc(sectionId)}">
  ${innerHtml}
  </div>
  </div>
@@ -176,16 +184,18 @@ function wireToggleButtons(rootEl) {
    event.stopPropagation();
 
    const targetId = btn.getAttribute("data-toggle-target");
-   const target = rootEl.querySelector(`#${targetId}`);
+   const target = rootEl.querySelector(`#${CSS.escape(targetId)}`);
    if (!target) return;
 
-   const isOpen = target.classList.contains("open");
-   target.classList.toggle("open");
+   const nowOpen = target.classList.toggle("open");
+   btn.setAttribute("aria-expanded", String(nowOpen));
 
    const arrow = btn.querySelector(".arrow");
-   if (arrow) {
-    arrow.classList.toggle("open", !isOpen);
-   }
+   if (arrow) arrow.classList.toggle("open", nowOpen);
+
+   const state = loadOpenState(OPEN_SECTIONS_KEY);
+   state[targetId] = nowOpen;
+   saveOpenState(OPEN_SECTIONS_KEY, state);
   });
  });
 }
@@ -200,7 +210,11 @@ function loadOpenState(key) {
 }
 
 function saveOpenState(key, state) {
- localStorage.setItem(key, JSON.stringify(state));
+ try {
+  localStorage.setItem(key, JSON.stringify(state));
+ } catch {
+  /* tele a tároló vagy tiltott, nem kritikus */
+ }
 }
 
 function getMarketToneStyle(value) {
@@ -288,7 +302,7 @@ function render1X2Row(item) {
  <div class="market-left">
  ${
   item.home_team_crest
-   ? `<img src="${item.home_team_crest}" class="market-logo" alt="${item.home_team_name}">`
+   ? `<img src="${esc(item.home_team_crest)}" class="market-logo" alt="${esc(item.home_team_name)}">`
    : `<span class="market-short">1</span>`
  }
  </div>
@@ -304,7 +318,7 @@ function render1X2Row(item) {
  <div class="market-left">
  ${
   item.away_team_crest
-   ? `<img src="${item.away_team_crest}" class="market-logo" alt="${item.away_team_name}">`
+   ? `<img src="${esc(item.away_team_crest)}" class="market-logo" alt="${esc(item.away_team_name)}">`
    : `<span class="market-short">2</span>`
  }
  </div>
@@ -331,7 +345,7 @@ function createMatchCard(item) {
 
  const resultLine = isFinished
   ? `<div class="time"><b>Végeredmény:</b> ${homeGoals} - ${awayGoals} ${hasHalfTime ? `(${htHome}-${htAway})` : ""}</div>`
-  : `<div class="time">Kezdés: ${new Date(item.match_date).toLocaleString("hu-HU")}</div>`;
+  : `<div class="time">Kezdés: ${new Date(item.match_date).toLocaleString("hu-HU", { timeZone: TZ })}</div>`;
 
  const totalGoals = (
   Number(item.predicted_home_goals || 0) + Number(item.predicted_away_goals || 0)
@@ -348,15 +362,15 @@ function createMatchCard(item) {
  <div class="detail-grid">
  <div class="detail-box">
  <span class="label">Legvalószínűbb eredmény</span>
- <strong>${item.predicted_score || "-"}</strong>
+ <strong>${esc(item.predicted_score || "-")}</strong>
  </div>
  <div class="detail-box">
  <span class="label">1. félidő várható gól</span>
- <strong>${htGoalsDisplay}</strong>
+ <strong>${esc(htGoalsDisplay)}</strong>
  </div>
  <div class="detail-box">
  <span class="label">1. félidő 0.5 gól</span>
- <strong>${htTipDisplay}</strong>
+ <strong>${esc(htTipDisplay)}</strong>
  </div>
  <div class="detail-box">
  <span class="label">Hazai győzelem</span>
@@ -379,12 +393,13 @@ function createMatchCard(item) {
  <strong>${item.predicted_btts_probability ?? "-"}%</strong>
  </div>
  </div>
- <div class="explanation">${item.explanation || ""}</div>
+ <div class="explanation">${esc(item.explanation || "")}</div>
  `;
 
  const goalMatrixHtml = renderGoalMatrix(
   Number(item.predicted_home_goals || 0),
-  Number(item.predicted_away_goals || 0)
+  Number(item.predicted_away_goals || 0),
+  item.predicted_score || ""
  );
 
  const matchKey = String(item.match_id);
@@ -405,11 +420,11 @@ function createMatchCard(item) {
  <div class="team-side">
  ${
   item.home_team_crest
-   ? `<img src="${item.home_team_crest}" class="team-logo" alt="${item.home_team_name}">`
+   ? `<img src="${esc(item.home_team_crest)}" class="team-logo" alt="${esc(item.home_team_name)}">`
    : ""
  }
  <div class="team-name-wrap">
- <span class="team-name">${item.home_team_name}</span>
+ <span class="team-name">${esc(item.home_team_name)}</span>
  ${renderInlineTeamForm(item.home_form)}
  </div>
  </div>
@@ -431,12 +446,12 @@ function createMatchCard(item) {
 
  <div class="team-side away-side">
  <div class="team-name-wrap away-name-wrap">
- <span class="team-name">${item.away_team_name}</span>
+ <span class="team-name">${esc(item.away_team_name)}</span>
  ${renderInlineTeamForm(item.away_form)}
  </div>
  ${
   item.away_team_crest
-   ? `<img src="${item.away_team_crest}" class="team-logo" alt="${item.away_team_name}">`
+   ? `<img src="${esc(item.away_team_crest)}" class="team-logo" alt="${esc(item.away_team_name)}">`
    : ""
  }
  </div>
@@ -456,7 +471,7 @@ function createMatchCard(item) {
 
  <div class="compact-box">
  <span class="label">2,5 gól</span>
- <strong>${item.final_over25_tip}</strong>
+ <strong>${esc(item.final_over25_tip ?? "-")}</strong>
  </div>
 
  <div class="compact-box">
@@ -465,8 +480,8 @@ function createMatchCard(item) {
  </div>
  </div>
 
- ${createToggleSection("AI részletes tipp", detailHtml)}
- ${createToggleSection("Gólmátrix", goalMatrixHtml)}
+ ${createToggleSection("AI részletes tipp", detailHtml, `toggle-${matchKey}-detail`)}
+ ${createToggleSection("Gólmátrix", goalMatrixHtml, `toggle-${matchKey}-matrix`)}
  </div>
  `;
 
@@ -507,8 +522,8 @@ function createLeagueBlock(league) {
 
  header.innerHTML = `
  <span class="league-title-wrap">
- ${league.emblem ? `<img src="${league.emblem}" class="league-logo" alt="${league.name}">` : ""}
- <span>${league.name}</span>
+ ${league.emblem ? `<img src="${esc(league.emblem)}" class="league-logo" alt="${esc(league.name)}">` : ""}
+ <span>${esc(league.name)}</span>
  </span>
 
  <span class="league-meta">
@@ -544,76 +559,6 @@ function createLeagueBlock(league) {
  return wrapper;
 }
 
-function renderOverallStats(overallStats) {
- const total = overallStats?.total || 0;
- const exact = overallStats?.exact || 0;
- const over = overallStats?.over || 0;
- const btts = overallStats?.btts || 0;
- const winner = overallStats?.winner || 0;
-
- const exactPct = total ? ((exact / total) * 100).toFixed(0) : 0;
- const overPct = total ? ((over / total) * 100).toFixed(0) : 0;
- const bttsPct = total ? ((btts / total) * 100).toFixed(0) : 0;
- const winnerPct = total ? ((winner / total) * 100).toFixed(0) : 0;
-
- const isOpen = "true";
-
- aiStatsEl.innerHTML = `
- <section class="card top-stat-card top-stat-collapsible">
- <button class="top-stat-toggle" type="button">
- <div class="top-stat-header">
- <div>
- <div class="top-stat-kicker">Összesített AI stat</div>
- <div class="top-stat-title">AI teljesítmény</div>
- </div>
- <div class="top-stat-right">
- <div class="top-stat-badge">${total} meccs</div>
- <span class="arrow ${isOpen ? "open" : ""}"></span>
- </div>
- </div>
- </button>
-
- <div class="top-stat-body ${isOpen ? "open" : ""}">
- <div class="top-stat-grid">
- <div class="top-mini-box">
- <span class="label">Pontos eredmény</span>
- <strong>${exact}</strong>
- <small>${exactPct}%</small>
- </div>
-
- <div class="top-mini-box highlight">
- <span class="label">Helyes 1X2 tipp</span>
- <strong>${winner}</strong>
- <small>${winnerPct}%</small>
- </div>
-
- <div class="top-mini-box">
- <span class="label">Over 2.5 találat</span>
- <strong>${over}</strong>
- <small>${overPct}%</small>
- </div>
-
- <div class="top-mini-box">
- <span class="label">Mindkét csapat gól</span>
- <strong>${btts}</strong>
- <small>${bttsPct}%</small>
- </div>
- </div>
- </div>
- </section>
- `;
-
- const toggleBtn = aiStatsEl.querySelector(".top-stat-toggle");
- const body = aiStatsEl.querySelector(".top-stat-body");
- const arrow = aiStatsEl.querySelector(".arrow");
-
- toggleBtn.addEventListener("click", () => {
-  const nowOpen = body.classList.toggle("open");
-  arrow.classList.toggle("open", nowOpen);
-  localStorage.setItem(OPEN_STATS_KEY, String(nowOpen));
- });
-}
-
 async function loadSavedAiTicket() {
  try {
   const res = await fetch("/.netlify/functions/read-ai-ticket");
@@ -647,13 +592,13 @@ function renderSavedAiTicket(data) {
  const settledCount = picks.filter((p) => p.is_hit !== null).length;
 
  const headerBadge = ticket.is_full_hit
-  ? " FULL HIT"
+  ? "🔥 FULL HIT"
   : `${hits}/${total}`;
 
  const header = `
  <div class="ticket-pick">
  <div class="ticket-pick-text">
- <strong>${ticket.title || "Mai AI Tippmix"}</strong><br>
+ <strong>${esc(ticket.title || "Mai AI Tippmix")}</strong><br>
  <small>Értékelt tippek: ${settledCount}/${total}</small>
  </div>
  <div class="ticket-pick-strength">${headerBadge}</div>
@@ -664,14 +609,14 @@ function renderSavedAiTicket(data) {
   .map((pick) => {
    let badge = `${Number(pick.pick_value || 0).toFixed(0)}%`;
 
-   if (pick.is_hit === true) badge = " ";
-   if (pick.is_hit === false) badge = " ";
+   if (pick.is_hit === true) badge = "✅";
+   if (pick.is_hit === false) badge = "❌";
 
    return `
  <div class="ticket-pick">
  <div class="ticket-pick-text">
- ${pick.home_team_name} - ${pick.away_team_name}<br>
- <small>${pick.pick_label}</small>
+ ${esc(pick.home_team_name)} - ${esc(pick.away_team_name)}<br>
+ <small>${esc(pick.pick_label)}</small>
  </div>
  <div class="ticket-pick-strength">${badge}</div>
  </div>
@@ -687,12 +632,11 @@ function renderData(payload) {
  const grouped = groupByLeague(items);
  const leagues = Object.values(grouped);
 
- renderOverallStats(payload.overall_stats || { total: 0, exact: 0, over: 0, btts: 0, winner: 0 });
 
  const newList = document.createElement("div");
 
  if (!items.length) {
-  statusEl.textContent = "Nincs mai predikció az adatbázisban.";
+  if (statusEl) statusEl.textContent = "Nincs mai predikció az adatbázisban.";
   listEl.innerHTML = "";
   return;
  }
@@ -705,59 +649,36 @@ function renderData(payload) {
  listEl.replaceChildren(...newList.childNodes);
 }
 
-async function loadPredictions(forceRefresh = false, silent = false) {
+async function loadPredictions(silent = false) {
  if (!silent && statusEl) {
   statusEl.textContent = "Betöltés...";
  }
 
  try {
-  if (!forceRefresh) {
-   const cached = localStorage.getItem(CACHE_KEY);
+  const [response, ticketData] = await Promise.all([
+   fetch("/.netlify/functions/read-predictions"),
+   loadSavedAiTicket()
+  ]);
 
-   if (cached) {
-    const parsed = JSON.parse(cached);
-
-    if (Date.now() - parsed.time < CACHE_TIME) {
-     renderData(parsed.data);
-
-     const cachedTicketData = await loadSavedAiTicket();
-     renderSavedAiTicket(cachedTicketData);
-
-     if (!silent && statusEl) statusEl.textContent = "Frissítve";
-     return parsed.data;
-    }
-   }
-  }
-
-  const response = await fetch("/.netlify/functions/read-predictions");
   const data = await response.json();
 
   if (!response.ok) {
    throw new Error(data.error || "Szerverhiba");
   }
 
-  localStorage.setItem(
-   CACHE_KEY,
-   JSON.stringify({
-    time: Date.now(),
-    data
-   })
-  );
-
   renderData(data);
-
-  const ticketData = await loadSavedAiTicket();
   renderSavedAiTicket(ticketData);
 
-  if (!silent && statusEl) {
-   statusEl.textContent = `Betöltve DB-ből: ${(data.predictions || []).length} mai predikció`;
+  if (statusEl) {
+   const time = new Date().toLocaleTimeString("hu-HU", { timeZone: TZ });
+   statusEl.textContent = `Frissítve: ${time} • ${(data.predictions || []).length} mai meccs`;
   }
 
   return data;
  } catch (error) {
   console.error("Load predictions error:", error);
 
-  if (!silent && statusEl) {
+  if (statusEl) {
    statusEl.textContent = error.message || "Hiba történt.";
   }
 
@@ -773,41 +694,54 @@ function hasLiveMatchInPayload(payload) {
  );
 }
 
-let frontendRefreshTimer = null;
+let refreshTimer = null;
 
-async function refreshFrontendData(silent = true) {
- const data = await loadPredictions(true, silent);
-
- const hasLive = hasLiveMatchInPayload(data);
- const nextRefreshMs = hasLive ? 30000 : 300000;
-
- if (frontendRefreshTimer) {
-  clearTimeout(frontendRefreshTimer);
- }
-
- frontendRefreshTimer = setTimeout(() => {
-  refreshFrontendData(true);
- }, nextRefreshMs);
+function scheduleRefresh(hasLive) {
+ if (refreshTimer) clearTimeout(refreshTimer);
+ refreshTimer = setTimeout(refreshFrontendData, hasLive ? 45000 : 300000);
 }
 
-window.addEventListener("DOMContentLoaded", async () => {
- const firstData = await loadPredictions(true, false);
+async function refreshFrontendData() {
+ refreshTimer = null;
 
- document.getElementById("ticketToggle")?.addEventListener("click", () => {
-  const el = document.getElementById("ai-ticket");
-  const arrow = document.getElementById("ticketArrow");
-  if (!el) return;
+ // háttérben lévő fülön nem pörgetjük a szervert
+ if (document.hidden) return;
 
+ const data = await loadPredictions(true);
+ scheduleRefresh(hasLiveMatchInPayload(data));
+}
+
+function setupTicketToggle() {
+ const toggle = document.getElementById("ticketToggle");
+ const el = document.getElementById("ai-ticket");
+ const arrow = document.getElementById("ticketArrow");
+ if (!toggle || !el) return;
+
+ const flip = () => {
   const nowOpen = el.style.display === "none" || el.style.display === "";
   el.style.display = nowOpen ? "block" : "none";
+  toggle.setAttribute("aria-expanded", String(nowOpen));
+  if (arrow) arrow.textContent = nowOpen ? "▲" : "▼";
+ };
 
-  if (arrow) {
-   arrow.textContent = nowOpen ? "▲" : "▼";
+ toggle.addEventListener("click", flip);
+ toggle.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" || event.key === " ") {
+   event.preventDefault();
+   flip();
   }
  });
+}
 
- const hasLive = hasLiveMatchInPayload(firstData);
- frontendRefreshTimer = setTimeout(() => {
-  refreshFrontendData(true);
- }, hasLive ? 30000 : 300000);
+document.addEventListener("visibilitychange", () => {
+ if (!document.hidden && !refreshTimer) {
+  refreshFrontendData();
+ }
+});
+
+window.addEventListener("DOMContentLoaded", async () => {
+ setupTicketToggle();
+
+ const firstData = await loadPredictions(false);
+ scheduleRefresh(hasLiveMatchInPayload(firstData));
 });

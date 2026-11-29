@@ -18,7 +18,7 @@ html, body { max-width: 100%; overflow-x: hidden; }
 body {
   margin: 0;
   min-height: 100vh;
-  font-family: 'Inter', Arial, sans-serif;
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif;
   color: var(--text);
   background:
     radial-gradient(circle at top, rgba(79, 141, 253, 0.08), transparent 35%),
@@ -503,8 +503,8 @@ header { text-align: center; margin: 0; padding: 0; border-bottom: 0; }
   .half-time-score { font-size: 10px !important; }
   
   /* Formakarikák mobilon: fixen 1 sor */
-  .inline-team-form { gap: 2px !important; min-height: 15px !important; flex-wrap: nowrap !important; }
-  .form-badge { min-width: 14px !important; height: 14px !important; font-size: 7px !important; line-height: 14px !important; border-radius: 3px !important; }
+  .inline-team-form { gap: 2px !important; min-height: 17px !important; flex-wrap: nowrap !important; }
+  .form-badge { min-width: 16px !important; height: 16px !important; font-size: 9px !important; line-height: 16px !important; border-radius: 3px !important; }
 
   /* 1X2 kapszulák */
   .market-row { grid-template-columns: repeat(3, minmax(0, 1fr)) !important; gap: 6px !important; margin-bottom: 10px !important; }
@@ -547,3 +547,27 @@ header { text-align: center; margin: 0; padding: 0; border-bottom: 0; }
   .compact-box strong, .detail-box strong { font-size: 12px !important; }
   .team-name { font-size: 11px; }
 }
+
+/* ===== HOZZÁADOTT SZABÁLYOK ===== */
+.hit-pill.pending { background: rgba(250,204,21,0.12); border: 1px solid rgba(250,204,21,0.35); color: #facc15; }
+
+.admin-actions-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.admin-run-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.admin-output {
+  min-height: 48px; max-height: 360px; overflow: auto; margin: 0; padding: 12px 14px;
+  border-radius: 12px; background: rgba(0,0,0,0.35); border: 1px solid var(--glass);
+  color: #cfe1ff; font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-word;
+}
+.admin-error { color: var(--bad); }
+
+.site-disclaimer { margin: 28px 0 8px; text-align: center; color: var(--muted); font-size: 12px; line-height: 1.5; }
+
+#ticketToggle { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .header-glow-line, .live-dot { animation: none !important; }
+  * { transition: none !important; }
+}
+.admin-settings-grid, .admin-metrics-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; margin-top: 12px; }
+.admin-change-list, .admin-ticket-summary { display: grid; gap: 8px; margin-top: 12px; }

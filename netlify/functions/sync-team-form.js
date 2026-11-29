@@ -1,6 +1,30 @@
 const { createClient } = require("@supabase/supabase-js");
 
-exports.handler = async function () {
+const crypto = require("crypto");
+
+function safeEqual(a, b) {
+ const x = Buffer.from(String(a));
+ const y = Buffer.from(String(b));
+ return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+
+function isInternalAuthorized(event) {
+ const expected = process.env.INTERNAL_TOKEN;
+ if (!expected) return true;
+ const headers = event?.headers || {};
+ const provided = headers["x-internal-token"] || headers["X-Internal-Token"] || "";
+ return safeEqual(provided, expected);
+}
+
+exports.handler = async function (event) {
+ if (!isInternalAuthorized(event)) {
+  return {
+   statusCode: 401,
+   headers: { "content-type": "application/json" },
+   body: JSON.stringify({ error: "Nincs jogosultság." })
+  };
+ }
+
  try {
   const supabaseUrl = process.env.SUPABASE_URL;
   const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -95,68 +119,99 @@ exports.handler = async function () {
    };
   }
 
+  // Melyik csapatnál van szükség friss lekérésre?
+  //  - nincs még cache sor            -> azonnal
+  //  - azóta lejátszott meccset (matches tábla) és a cache már 3+ órás -> frissítés
+  //  - kevesebb mint 5 formaeredmény  -> 6 óránként újrapróbáljuk
+  //  - a cache 10 napnál régebbi      -> biztonsági frissítés
+  // Ha nincs ilyen, NEM hívunk API-t (a régi kód csak átmásolta a régi sort és soha nem frissített).
   const { data: seasonCacheRows, error: cacheError } = await supabase
    .from("team_form_cache")
-   .select("*")
+   .select("team_id, last_5_form, last_finished_match_date, updated_at")
    .eq("season", season)
-   .order("updated_at", { ascending: false });
+   .in("team_id", teams.map((team) => team.team_id));
 
   if (cacheError) throw cacheError;
 
-  const latestSeasonCacheByTeam = new Map();
-  const todayCacheByTeam = new Map();
-
+  const cacheByTeam = new Map();
   for (const row of seasonCacheRows || []) {
-   if (!latestSeasonCacheByTeam.has(row.team_id)) {
-    latestSeasonCacheByTeam.set(row.team_id, row);
-   }
-   if (row.match_day === matchDay && !todayCacheByTeam.has(row.team_id)) {
-    todayCacheByTeam.set(row.team_id, row);
+   cacheByTeam.set(row.team_id, row);
+  }
+
+  const sinceIso = new Date(Date.now() - 21 * 24 * 60 * 60 * 1000).toISOString();
+
+  const { data: playedRows, error: playedError } = await supabase
+   .from("matches")
+   .select("match_date, home_team_id, away_team_id")
+   .eq("status", "FINISHED")
+   .gte("match_date", sinceIso);
+
+  if (playedError) throw playedError;
+
+  const lastPlayedByTeam = new Map();
+  for (const row of playedRows || []) {
+   const time = new Date(row.match_date).getTime();
+   for (const id of [row.home_team_id, row.away_team_id]) {
+    if (!id) continue;
+    if (!lastPlayedByTeam.has(id) || lastPlayedByTeam.get(id) < time) {
+     lastPlayedByTeam.set(id, time);
+    }
    }
   }
 
-  const rowsToCopy = [];
-  const teamsToFetch = [];
+  const HOUR_MS = 60 * 60 * 1000;
+  const nowMs = Date.now();
+  const fetchQueue = [];
+  let upToDateCount = 0;
 
   for (const team of teams) {
-   const todayCache = todayCacheByTeam.get(team.team_id);
-   const latestCache = latestSeasonCacheByTeam.get(team.team_id);
-   const latestForm = normalizeFormArray(latestCache?.last_5_form);
+   const cache = cacheByTeam.get(team.team_id);
 
-   if (todayCache && (todayCache.last_5_count > 0 || (todayCache.last_5_form && todayCache.last_5_form.length > 0))) {
+   if (!cache) {
+    fetchQueue.push({ team, priority: 0 });
     continue;
    }
-   
-   if (latestCache && latestForm.length >= 5) {
-    const { id, ...copyRow } = latestCache;
-    rowsToCopy.push({
-     ...copyRow,
-     match_day: matchDay,
-     season,
-     last_5_count: 5,
-     last_5_form: latestForm.slice(0, 5),
-     last10_ht_goals_for: latestCache.last10_ht_goals_for ?? null,
-     last10_ht_goals_against: latestCache.last10_ht_goals_against ?? null,
-     last10_ht_over05_rate: latestCache.last10_ht_over05_rate ?? null,
-     updated_at: new Date().toISOString()
-    });
+
+   const form = normalizeFormArray(cache.last_5_form);
+   const updatedAt = cache.updated_at ? new Date(cache.updated_at).getTime() : 0;
+   const cachedLastMatch = cache.last_finished_match_date
+    ? new Date(cache.last_finished_match_date).getTime()
+    : 0;
+   const age = nowMs - updatedAt;
+
+   const playedAfterCache = (lastPlayedByTeam.get(team.team_id) || 0) > cachedLastMatch;
+
+   if (playedAfterCache && age > 3 * HOUR_MS) {
+    fetchQueue.push({ team, priority: 1 });
+   } else if (form.length < 5 && age > 6 * HOUR_MS) {
+    fetchQueue.push({ team, priority: 2 });
+   } else if (age > 10 * 24 * HOUR_MS) {
+    fetchQueue.push({ team, priority: 2 });
    } else {
-    teamsToFetch.push(team);
+    upToDateCount += 1;
    }
   }
 
-  if (rowsToCopy.length > 0) {
-   const { error: copyError } = await supabase.from("team_form_cache").upsert(rowsToCopy, { onConflict: "season,team_id" });
-   if (copyError) throw copyError;
-  }
+  // stabil rendezés: először a hiányzók, utána a frissítendők (a kezdési sorrend megmarad)
+  const teamsToFetch = fetchQueue
+   .map((item, index) => ({ ...item, index }))
+   .sort((a, b) => a.priority - b.priority || a.index - b.index)
+   .map((item) => item.team);
 
-  const batch = teamsToFetch.slice(0, 4);
+  const requestedBatch = Number(event?.queryStringParameters?.batch);
+  const batchSize = Number.isFinite(requestedBatch) && requestedBatch > 0
+   ? Math.min(Math.floor(requestedBatch), 6)
+   : 4;
+
+  const batch = teamsToFetch.slice(0, batchSize);
+
+  let rateLimited = false;
 
   async function getRecentFinishedMatches(team) {
    try {
     const today = new Date();
     const past = new Date();
-    past.setFullYear(past.getFullYear() - 1); 
+    past.setDate(past.getDate() - 150);
 
     const dateTo = today.toISOString().split("T")[0];
     const dateFrom = past.toISOString().split("T")[0];
@@ -166,6 +221,12 @@ exports.handler = async function () {
     const response = await fetch(url, {
      headers: { "X-Auth-Token": footballToken }
     });
+
+    if (response.status === 429) {
+     rateLimited = true;
+     console.warn(`API rate limit [${team.team_name}], a következő futásnál folytatjuk.`);
+     return null;
+    }
 
     if (!response.ok) {
      console.error(`API hiba [${team.team_name}]: HTTP ${response.status}`);
@@ -367,6 +428,7 @@ exports.handler = async function () {
 
    if (recentMatches === null) {
     console.warn(`Kihagyva (újrapróbálkozás a következő cron futáskor): ${team.team_name}`);
+    if (rateLimited) break;
     await new Promise((resolve) => setTimeout(resolve, 2000));
     continue;
    }
@@ -397,10 +459,11 @@ exports.handler = async function () {
    headers: { "content-type": "application/json" },
    body: JSON.stringify({
     ok: true,
-    copied_from_cache: rowsToCopy.length,
+    up_to_date: upToDateCount,
+    rate_limited: rateLimited,
     fetched_new: fetchedRows.length,
     fetched_teams: fetchedTeams,
-    remaining_new_teams: Math.max(teamsToFetch.length - batch.length, 0),
+    remaining_to_fetch: Math.max(teamsToFetch.length - fetchedRows.length, 0),
     total_today_teams: teams.length,
     season,
     match_day: matchDay

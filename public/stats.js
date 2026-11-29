@@ -2,6 +2,15 @@ const statusEl = document.getElementById("stats-status");
 const statsEl = document.getElementById("monthly-stats");
 const reloadBtn = document.getElementById("reloadStatsBtn");
 
+function esc(value) {
+ return String(value ?? "")
+  .replace(/&/g, "&amp;")
+  .replace(/</g, "&lt;")
+  .replace(/>/g, "&gt;")
+  .replace(/"/g, "&quot;")
+  .replace(/'/g, "&#39;");
+}
+
 function pctText(value) {
  return `${Number(value || 0).toFixed(1)}%`;
 }
@@ -36,15 +45,15 @@ function renderDailyTickets(dailyTickets) {
  return dailyTickets
   .map((ticket, index) => {
    const dayId = safeDomId("day-ticket", ticket.id || index);
-   const isOpen = index === false;
+   const isOpen = false;
 
    const picksHtml = (ticket.picks || [])
     .map(
      (pick) => `
      <div class="monthly-pick-row">
       <div class="monthly-pick-main">
-       <strong>${pick.home_team_name} - ${pick.away_team_name}</strong>
-       <small>${pick.pick_label} • ${Number(pick.pick_value || 0).toFixed(0)}%</small>
+       <strong>${esc(pick.home_team_name)} - ${esc(pick.away_team_name)}</strong>
+       <small>${esc(pick.pick_label)} • ${Number(pick.pick_value || 0).toFixed(0)}%</small>
       </div>
       ${hitIcon(pick.is_hit)}
      </div>
@@ -56,7 +65,7 @@ function renderDailyTickets(dailyTickets) {
    <div class="monthly-ticket day-accordion">
     <button class="day-accordion-header" type="button" data-day-target="${dayId}">
      <div>
-      <strong>${ticket.ticket_day}</strong>
+      <strong>${esc(ticket.ticket_day)}</strong>
       <small>${ticket.hits}/${ticket.total_picks} találat • ${pctText(ticket.hit_rate)}</small>
      </div>
 
@@ -89,16 +98,16 @@ function renderDailyPredictions(dailyPredictions) {
  return dailyPredictions
   .map((day, index) => {
    const dayId = safeDomId("day-prediction", day.day || index);
-   const isOpen = index === false;
+   const isOpen = false;
 
    const matchesHtml = (day.matches || [])
     .map(
      (match) => `
      <div class="monthly-match-row">
       <div class="monthly-match-main">
-       <strong>${match.home_team_name} - ${match.away_team_name}</strong>
+       <strong>${esc(match.home_team_name)} - ${esc(match.away_team_name)}</strong>
        <small>
-        Tipp: ${match.predicted_score || "-"} • Eredmény: ${match.actual_score || "-"}
+        Tipp: ${esc(match.predicted_score || "-")} • Eredmény: ${esc(match.actual_score || "-")}
        </small>
       </div>
       <div class="monthly-hit-group">
@@ -116,7 +125,7 @@ function renderDailyPredictions(dailyPredictions) {
    <div class="monthly-ticket day-accordion">
     <button class="day-accordion-header" type="button" data-day-target="${dayId}">
      <div>
-      <strong>${day.day}</strong>
+      <strong>${esc(day.day)}</strong>
       <small>
        ${day.total || 0} meccs •
        Pontos ${day.exact_hits || 0}/${day.total || 0} •
@@ -146,17 +155,17 @@ function renderDailyPredictions(dailyPredictions) {
 function renderMonthBlock(monthData, index) {
  const prediction = monthData.prediction_stats || {};
  const ticket = monthData.ticket_stats || {};
- const isOpen = false;
+ const isOpen = index === 0;
 
  const ticketSectionId = safeDomId("month-tickets", monthData.month);
  const predictionSectionId = safeDomId("month-predictions", monthData.month);
 
  return `
- <section class="card month-accordion">
+ <section class="card month-accordion" data-month="${esc(monthData.month)}">
   <button class="month-accordion-header" type="button">
    <div>
-    <div class="top-stat-kicker">${monthData.month}</div>
-    <div class="month-title">${monthData.label}</div>
+    <div class="top-stat-kicker">${esc(monthData.month)}</div>
+    <div class="month-title">${esc(monthData.label)}</div>
    </div>
 
    <div class="month-header-right">
@@ -216,7 +225,7 @@ function renderMonthBlock(monthData, index) {
     </button>
 
     <div class="stats-sub-body" id="${ticketSectionId}">
-     ${renderDailyTickets(monthData.daily_tickets || [])}
+     ${monthData.details_loaded === false ? `<div class="ticket-empty">Betöltés...</div>` : renderDailyTickets(monthData.daily_tickets || [])}
     </div>
    </section>
 
@@ -230,12 +239,48 @@ function renderMonthBlock(monthData, index) {
     </button>
 
     <div class="stats-sub-body" id="${predictionSectionId}">
-     ${renderDailyPredictions(monthData.daily_predictions || [])}
+     ${monthData.details_loaded === false ? `<div class="ticket-empty">Betöltés...</div>` : renderDailyPredictions(monthData.daily_predictions || [])}
     </div>
    </section>
   </div>
  </section>
  `;
+}
+
+const loadedMonths = new Set();
+
+async function loadMonthDetails(block) {
+ const month = block.getAttribute("data-month");
+ if (!month || loadedMonths.has(month)) return;
+
+ loadedMonths.add(month);
+
+ const bodies = block.querySelectorAll(".stats-sub-body");
+ const ticketBody = bodies[0];
+ const predictionBody = bodies[1];
+
+ try {
+  const response = await fetch(
+   `/.netlify/functions/read-monthly-stats?month=${encodeURIComponent(month)}`
+  );
+  const data = await response.json();
+
+  if (!response.ok) {
+   throw new Error(data.error || "Nem sikerült betölteni a hónap részleteit.");
+  }
+
+  if (ticketBody) ticketBody.innerHTML = renderDailyTickets(data.daily_tickets || []);
+  if (predictionBody) predictionBody.innerHTML = renderDailyPredictions(data.daily_predictions || []);
+
+  wireDayAccordions(block);
+ } catch (error) {
+  console.error("Month details error:", error);
+  loadedMonths.delete(month); // újra próbálható a következő megnyitáskor
+
+  const message = `<div class="ticket-empty">${esc(error.message || "Hiba történt.")}</div>`;
+  if (ticketBody) ticketBody.innerHTML = message;
+  if (predictionBody) predictionBody.innerHTML = message;
+ }
 }
 
 function wireMonthAccordions() {
@@ -249,14 +294,19 @@ function wireMonthAccordions() {
   header.addEventListener("click", () => {
    const nowOpen = body.classList.toggle("open");
    if (arrow) arrow.classList.toggle("open", nowOpen);
+
+   if (nowOpen) loadMonthDetails(block);
   });
  });
 }
 
-function wireDayAccordions() {
- const buttons = document.querySelectorAll("[data-day-target]");
+function wireDayAccordions(root = document) {
+ const buttons = root.querySelectorAll("[data-day-target]");
 
  buttons.forEach((button) => {
+  if (button.dataset.wired === "1") return;
+  button.dataset.wired = "1";
+
   button.addEventListener("click", (event) => {
    event.stopPropagation();
 
@@ -283,8 +333,15 @@ function renderStats(data) {
  }
 
  statsEl.innerHTML = months.map(renderMonthBlock).join("");
+ loadedMonths.clear();
  wireMonthAccordions();
  wireDayAccordions();
+
+ // a legfrissebb hónap alapból nyitva van, ennek a részleteit rögtön betöltjük
+ const firstBlock = statsEl.querySelector(".month-accordion");
+ if (firstBlock && firstBlock.querySelector(".month-accordion-body.open")) {
+  loadMonthDetails(firstBlock);
+ }
 }
 
 async function loadMonthlyStats() {

@@ -1,4 +1,11 @@
+const crypto = require("crypto");
 const { createClient } = require("@supabase/supabase-js");
+
+function safeEqual(a, b) {
+ const x = Buffer.from(String(a));
+ const y = Buffer.from(String(b));
+ return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
 
 exports.handler = async function (event) {
  try {
@@ -18,7 +25,7 @@ exports.handler = async function (event) {
    };
   }
 
-  if (requestToken !== adminToken) {
+  if (!safeEqual(requestToken, adminToken)) {
    return {
     statusCode: 401,
     headers: { "content-type": "application/json" },
@@ -76,13 +83,18 @@ exports.handler = async function (event) {
 
   if (finishedCountError) throw finishedCountError;
 
-  const today = new Date().toISOString().slice(0, 10);
+  // logikai nap (UTC-6 óra), egyezik a sync-predictions / read-predictions logikájával
+  const logicalNow = new Date(Date.now() - 6 * 60 * 60 * 1000);
+  const today = logicalNow.toISOString().slice(0, 10);
+  const tomorrow = new Date(logicalNow.getTime() + 24 * 60 * 60 * 1000)
+   .toISOString()
+   .slice(0, 10);
 
   const { data: todayPredictions, error: todayPredictionsError } = await supabase
    .from("predictions_history")
    .select("match_id,status,final_over25_tip,final_btts_tip,predicted_1x2_pick")
-   .gte("match_date", `${today}T00:00:00`)
-   .lte("match_date", `${today}T23:59:59`);
+   .gte("match_date", `${today}T00:00:00.000Z`)
+   .lte("match_date", `${tomorrow}T06:00:00.000Z`);
 
   if (todayPredictionsError) throw todayPredictionsError;
 
