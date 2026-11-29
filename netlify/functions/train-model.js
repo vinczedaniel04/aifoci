@@ -335,7 +335,8 @@ exports.handler = async function (event) {
     tipOver: r.final_over25_tip === "2,5 FELETT",
     tipBtts: r.final_btts_tip === "IGEN",
     tipHt: r.final_ht_over05_tip === "0,5 FELETT",
-    pick: r.predicted_1x2_pick || null
+    // a tárolt tipp HOME/DRAW/AWAY, az eredmény H/D/A: egységesítjük
+    pick: { HOME: "H", DRAW: "D", AWAY: "A" }[r.predicted_1x2_pick] || null
    };
   });
 
